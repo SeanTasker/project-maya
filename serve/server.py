@@ -184,6 +184,9 @@ QUEUE_PING_S = 2.0
 QUEUE_TICK_S = 15.0
 QUEUE_WEDGED_S = 120.0
 QUEUE_WARN_S = 60.0
+HOOK_TICK_S = 5.0          # how often the hook watcher checks whether the server has gone idle
+HOOK_WAKE_TIMEOUT_S = 30.0  # the wake hook holds a request at most this long (a stuck script cannot wedge the server)
+HOOK_RUN_TIMEOUT_S = 60.0   # any hook script that runs longer than this is killed
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -2378,6 +2381,16 @@ class Service:
         # STRATA_GLM_SLOT_KEEP=1 the conversation in the model is kept on disk across it.
         self.idle_unload_s = 0.0
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
+        # "hook_idle" / "hook_wake" (hook_idle_after): shell commands run when the server has gone idle and when the
+        # first request ends such an idle period - e.g. turning idle V100s down with nvidia-smi (a CUDA context keeps
+        # them from idling on their own) and back up before the request runs.  The idle one runs once per idle period
+        # (hook_idle_after seconds with no request running or waiting); the wake one holds that request for at most
+        # HOOK_WAKE_TIMEOUT_S.  Both get MAYA_HOOK_EVENT, MAYA_HOOK_IDLE_S, MAYA_HOOK_MODEL and MAYA_HOOK_GPUS.
+        self.hook_idle_cmd = ""
+        self.hook_wake_cmd = ""
+        self.hook_idle_after = 300.0
+        self.hooks_asleep = False                        # the idle threshold was crossed and no request has come since
+        self._hook_lock = threading.Lock()               # one hook script at a time (an idle one never runs over a wake)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
@@ -2644,6 +2657,95 @@ class Service:
                 except Exception as e:  # noqa: BLE001 - tried again at the next turn; the thread keeps running
                     print(f"[maya] idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
+
+    def start_hooks(self):
+        """The idle/wake hooks: a watcher like the idle unload's, which runs the idle script once the server has spent
+        hook_idle_after seconds with no request running or waiting - once per idle period, the next request re-arms
+        it.  With neither hook configured this does nothing."""
+        if not (self.hook_idle_cmd or self.hook_wake_cmd):
+            return
+
+        def loop():
+            while True:
+                time.sleep(max(1.0, min(HOOK_TICK_S, (self.hook_idle_after or HOOK_TICK_S) / 2)))
+                try:
+                    with self.status_lock:
+                        busy = self.status.get("busy") or self.status.get("queued")
+                    if busy or self.active or self.fifo.waiting():
+                        self.hooks_asleep = False       # a request came: the next idle period starts when it ends
+                        continue
+                    if self.hooks_asleep or not self.hook_idle_cmd \
+                            or time.time() - (self.last_request_at or self.started_at) < self.hook_idle_after:
+                        continue
+                except Exception:  # noqa: BLE001 - a watcher must never end
+                    continue
+                with self._hook_lock:                   # a request that arrives meanwhile wakes instead
+                    if self.hooks_asleep:
+                        continue
+                    self.hooks_asleep = True
+                    self._run_hook("idle", timeout=HOOK_RUN_TIMEOUT_S)
+
+        threading.Thread(target=loop, daemon=True, name="strata-hooks").start()
+
+    def note_wake(self):
+        """A request is about to queue: it ends the idle period, so the state re-arms here, and if the server had gone
+        idle past the threshold its wake script runs first - held under the hook lock, so an idle script that is
+        mid-run finishes before the wake one starts, and a parallel request cannot run it twice.  The request waits
+        for at most HOOK_WAKE_TIMEOUT_S, so a stuck script delays an answer instead of ending it."""
+        if not self.hooks_asleep:
+            return
+        if not self.hook_wake_cmd:
+            self.hooks_asleep = False                   # no script to run; the next idle period starts fresh
+            return
+        if not self._hook_lock.acquire(timeout=HOOK_WAKE_TIMEOUT_S):
+            print(f"[maya] hook wake: the idle script is still running after {HOOK_WAKE_TIMEOUT_S:.0f} s; the request "
+                  f"goes on without it", flush=True)
+            return
+        try:
+            if not self.hooks_asleep:                   # a parallel request woke the server while we waited
+                return
+            self.hooks_asleep = False
+            self._run_hook("wake", timeout=HOOK_WAKE_TIMEOUT_S)
+        finally:
+            self._hook_lock.release()
+
+    def hook_gpus(self) -> str:
+        """The server's GPUs as nvidia-smi numbers them ("0,2"), for MAYA_HOOK_GPUS."""
+        gpus = getattr(self, "gpu_indices", None) or ([] if getattr(self, "gpu_index", None) is None
+                                                      else [self.gpu_index])
+        return ",".join(str(g) for g in gpus)
+
+    def _hook_env(self, event: str) -> dict:
+        """The script's environment: this server's, plus what tells one script which event woke it and for what."""
+        env = dict(os.environ)
+        env["MAYA_HOOK_EVENT"] = event
+        env["MAYA_HOOK_IDLE_S"] = f"{self.hook_idle_after:g}"
+        env["MAYA_HOOK_GPUS"] = self.hook_gpus()
+        if self.model_label:
+            env["MAYA_HOOK_MODEL"] = self.model_label
+        return env
+
+    def _run_hook(self, event: str, timeout: float) -> None:
+        """One hook script, through the shell (so it can be 'sudo ...' or hold arguments), timed, logged, never fatal:
+        a script that fails or hangs is reported and the server carries on."""
+        cmd = self.hook_idle_cmd if event == "idle" else self.hook_wake_cmd
+        label = f"hook {event}"
+        print(f"[maya] {label}: running", flush=True)
+        started = time.time()
+        try:
+            r = subprocess.run(cmd, shell=True, env=self._hook_env(event), capture_output=True, text=True,
+                               timeout=timeout, start_new_session=os.name == "posix")
+            took = time.time() - started
+            if r.returncode == 0:
+                print(f"[maya] {label}: done in {took:.1f} s", flush=True)
+            else:
+                out = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+                tail = (": " + " | ".join(out)) if out else ""
+                print(f"[maya] {label}: exit {r.returncode} after {took:.1f} s{tail}", flush=True)
+        except subprocess.TimeoutExpired:
+            print(f"[maya] {label}: killed after {timeout:.0f} s without finishing - the server goes on", flush=True)
+        except Exception as e:  # noqa: BLE001 - a hook must never take the server or a request down
+            print(f"[maya] {label}: {e}", flush=True)
 
     def reloading(self) -> bool:
         with self.status_lock:
@@ -4195,6 +4297,7 @@ class Service:
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
+        self.note_wake()   # a request after an idle period runs the wake hook first (at most HOOK_WAKE_TIMEOUT_S)
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
@@ -7055,6 +7158,16 @@ def main() -> int:
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
                          '0: never)')
+    ap.add_argument("--hook-idle", default=None, metavar="COMMAND",
+                    help="shell command run once when the server has been idle (no request running or waiting) for "
+                         '--hook-idle-after seconds - e.g. turning the GPUs down; the model stays loaded (also '
+                         '"hook_idle" in the config)')
+    ap.add_argument("--hook-wake", default=None, metavar="COMMAND",
+                    help="shell command run when the first request ends such an idle period, before the request runs; "
+                         'the request waits for it for at most 30 s (also "hook_wake" in the config)')
+    ap.add_argument("--hook-idle-after", type=float, default=None, metavar="SECONDS",
+                    help='seconds without a request running or waiting before the idle hook runs (default 300; also '
+                         '"hook_idle_after" in the config; 0: as soon as the server is idle)')
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
@@ -7221,6 +7334,15 @@ def main() -> int:
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            maya_quants.default_thinking_budget(cfg) if a.engine == "maya" else 32768)         if svc.think_end_id is not None else 0
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
+    svc.hook_idle_cmd = str(a.hook_idle if a.hook_idle is not None else cfg.get("hook_idle") or "")
+    svc.hook_wake_cmd = str(a.hook_wake if a.hook_wake is not None else cfg.get("hook_wake") or "")
+    hook_after = a.hook_idle_after if a.hook_idle_after is not None else cfg.get("hook_idle_after")
+    if hook_after is not None:
+        svc.hook_idle_after = max(0.0, float(hook_after))
+    if svc.hook_idle_cmd or svc.hook_wake_cmd:
+        which = " and ".join(name for name, cmd in (("idle", svc.hook_idle_cmd), ("wake", svc.hook_wake_cmd)) if cmd)
+        print(f"[maya] hooks: {which} script" + ("s" if " and " in which else "")
+              + f", the idle one after {svc.hook_idle_after:g} s without requests", flush=True)
     # GLM-5.3 (glm-dsa): a request that asks for Max itself may think up to 65536 tokens while the budget is the
     # default (the owner, 2026-11-07); a budget the user set applies at every level (Service.think_budget_max)
     svc.think_budget_max = think_budget_at_max(svc.template, cfg, svc.think_budget)
@@ -7291,6 +7413,7 @@ def main() -> int:
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
+    svc.start_hooks()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if vision else ''}"
