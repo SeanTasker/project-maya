@@ -92,15 +92,20 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--kv-resident", cfg["args"])
         self.assertEqual((cfg["model_name"], cfg["sampling"], cfg["reasoning_effort"]),
                          ("glm-5.3", {"temperature": 1.0, "top_p": 0.95}, "max"))
-        # a setup again over a config with streaming on and a window (an older setup, or by hand): not kept
+        # a setup again over a config with streaming on and a window (by hand, or the Models page): kept - opt-in
         p = self.root / "maya-glm-5.3-ud-iq2_m.json"
         old = json.loads(p.read_text())
         old["args"] = [("on" if a == "off" else a) for a in old["args"]] + ["--kv-resident", "32768", "--parallel", "2"]
         p.write_text(json.dumps(old))
         again = self.write(self.dsa, "GLM-5.3-UD-IQ2_M", ("download", "GLM-5.3-UD-IQ2_M"))
+        self.assertEqual((maya.flag_value(again["args"], "--kv-streaming"), maya.flag_value(again["args"], "--kv-resident")),
+                         ("on", "32768"))
+        self.assertEqual(maya.flag_value(again["args"], "--parallel"), "2")        # (the rest kept as before)
+        with patch.object(maya.G53, "KV_STREAMING_BY_HAND", False):                # (the gate closed: not kept)
+            p.write_text(json.dumps(old))
+            again = self.write(self.dsa, "GLM-5.3-UD-IQ2_M", ("download", "GLM-5.3-UD-IQ2_M"))
         self.assertEqual(maya.flag_value(again["args"], "--kv-streaming"), "off")
         self.assertNotIn("--kv-resident", again["args"])
-        self.assertEqual(maya.flag_value(again["args"], "--parallel"), "2")        # (the rest kept as before)
 
     def test_flash_as_before(self):
         with Quiet() as q:
@@ -123,6 +128,31 @@ class Setup(unittest.TestCase):
         self.assertEqual((xs["sampling"], xs["thinking_budget"]),
                          ({"temperature": 0.7, "top_p": 0.95, "min_p": 0.05}, 8192))   # (Flash Maya-XS's own)
 
+    def test_vision_settings_survive_a_setup_again(self):
+        """A pinned encoder card ("gpu": <n>, serve/server.py) and its settings survive a setup again: the entry
+        vision_step brings is fresh, the config before's gpu / max_tokens win - the user's choice, not the
+        installer's.  Card 0 counts: the kept value must survive as the falsy number it is."""
+        vnew = {"exe": "/bin/maya-vision", "mmproj": "/m/mmproj.gguf", "model": "/m/vocab.gguf", "gpu": True}
+        with Quiet():
+            cfg = json.loads(maya.write_config(self.a, self.pc, {}, self.flash, "Maya-M", 131072,
+                                               self.root / "models", dict(vnew), ("download", "Maya-M")).read_text())
+        self.assertEqual(cfg["vision"], vnew)                                   # (a first setup: the fresh entry)
+        p = self.root / "maya-maya-m.json"
+        old = json.loads(p.read_text())
+        old["vision"] = {**old["vision"], "gpu": 0, "max_tokens": 2048}         # (pinned to the second card)
+        p.write_text(json.dumps(old))
+        with Quiet():
+            again = json.loads(maya.write_config(self.a, self.pc, {}, self.flash, "Maya-M", 131072,
+                                                 self.root / "models", dict(vnew), ("download", "Maya-M")).read_text())
+        self.assertEqual(again["vision"], {**vnew, "gpu": 0, "max_tokens": 2048})   # (kept, both)
+        off = json.loads(p.read_text())                                         # (Images off: the Models page)
+        off["vision_off"] = off.pop("vision")
+        p.write_text(json.dumps(off))
+        with Quiet():
+            back = json.loads(maya.write_config(self.a, self.pc, {}, self.flash, "Maya-M", 131072,
+                                                self.root / "models", dict(vnew), ("download", "Maya-M")).read_text())
+        self.assertEqual((back["vision"]["gpu"], back["vision"]["max_tokens"]), (0, 2048))   # (vision_off too)
+
     def test_glm53_defaults_never_flash_quant_values(self):
         sampling, effort = maya.g53_defaults(("download", "Maya-XS-IQ1_S"), "Maya-XS-IQ1_S")   # (a tier Flash tuned)
         self.assertEqual((sampling, effort), ({"temperature": 1.0, "top_p": 0.95}, "max"))
@@ -142,6 +172,28 @@ class Setup(unittest.TestCase):
         profile(self.g53_profile, 46, 288)                                         # (another model's: not passed)
         self.assertIsNone(maya.maya_sync.profile_for(self.dsa, self.shipped, self.g53_profile))
         self.assertEqual(maya.maya_sync.profile_for(self.flash, self.shipped, self.g53_profile), self.shipped)
+
+    def test_dense_weights_that_cannot_fit_end_the_setup(self):
+        """#1169: Maya-XS's dense weights (~17 GB) always go to VRAM, so on one 16 GB card the setup ends before the
+        download and says that VRAM, not RAM, is short (--force-fit: a warning, and on); where they fit it says nothing."""
+        one = lambda gb, **kw: {"gpus": [{"index": 0, "vram_gb": gb, **kw}]}   # noqa: E731
+        no = type("A", (), {"force_fit": False})()
+        with Quiet() as q, self.assertRaises(SystemExit):
+            maya.g53_fit_gate(no, one(16), "GLM-5.3-Maya-XS")
+        self.assertIn("dense weights (about 17.0 GB) always go to the GPU", q.text)
+        self.assertIn("this GPU has 16.0 GB in all", q.text)
+        self.assertIn("Nothing was downloaded", q.text)
+        with Quiet() as q:
+            self.assertFalse(maya.g53_fit_gate(type("A", (), {"force_fit": True})(), one(16), "GLM-5.3-Maya-XS"))
+        self.assertIn("going on (--force-fit)", q.text)
+        with Quiet() as q:
+            self.assertTrue(maya.g53_fit_gate(no, one(24), "GLM-5.3-Maya-XS"))
+            self.assertTrue(maya.g53_fit_gate(no, {"gpus": [{"index": i, "vram_gb": 12} for i in range(2)]},
+                                              "GLM-5.3-Maya-XS"))               # (24 GB in all: its layers split)
+            self.assertTrue(maya.g53_fit_gate(no, one(0.5, arch="gfx1151"), "GLM-5.3-Maya-XS"))   # (an APU: its RAM)
+            self.assertTrue(maya.g53_fit_gate(no, one(16), "some-local-quant"))  # (figures not known: not checked)
+            self.assertTrue(maya.g53_fit_gate(no, {"gpus": []}, "GLM-5.3-Maya-XS"))
+        self.assertEqual(q.text.strip(), "")
 
     def test_contexts_that_fit(self):
         one = lambda gb, **kw: {"gpus": [{"index": 0, "vram_gb": gb, **kw}]}   # noqa: E731
@@ -204,6 +256,52 @@ class Setup(unittest.TestCase):
         flash = self.offered(("download", "Maya-M"), one)
         self.assertEqual(flash, {"contexts": maya.CONTEXTS,
                                  "recommended": maya.recommended_context(("download", "Maya-M"), one)})
+
+    def test_apu_context_keeps_the_whole_model_in_memory(self):
+        """A unified-memory APU (the GPU's share and the RAM one pool): the largest context whose cache leaves the whole
+        model in memory.  As measured on a 192 GB Gorgon Halo on Windows (160 GB the GPU's, ~32 GB RAM) with Maya-XS:
+        256K (~15.7 GB of cache) put 10.1 GB of experts on the SSD, 64K still 55 experts (0.43 GB): 32K is recommended
+        (APU_CONTEXT_SAFETY_GB)."""
+        need, kv = maya.g53_figures("GLM-5.3-Maya-XS")[0], maya.G53.KV_BYTES
+        self.assertEqual(maya.apu_context(160, 31.6, need, kv), 32768)
+        self.assertEqual(maya.apu_context(160, 31.6, need, kv, contexts=maya.CONTEXTS + [262144]), 32768)
+        self.assertEqual(maya.apu_context(160, 31.6, need, kv, parallel=2), 8192)        # (a cache each)
+        self.assertEqual(maya.apu_context(200, 64, need, kv), 131072)                    # (room: the largest)
+        self.assertIsNone(maya.apu_context(96, 31.6, need, kv))                          # (the model alone spills)
+        self.assertIsNone(maya.apu_context(160, 0, need, kv))                            # (the RAM did not read)
+        # Linux: the GPU's memory is drawn from the RAM - one memory, counted once (fit_memory's rule): a 192 GB Halo
+        # whose GPU maps 160 GB of its 188 GB RAM has ~188 GB, not 348
+        self.assertEqual(maya.apu_memory(160, 188, linux=True), 188)
+        self.assertAlmostEqual(maya.apu_memory(160, 31.6, linux=False), 191.6)
+        self.assertEqual(maya.apu_context(160, 188, need, kv, linux=True),
+                         maya.apu_context(0, 188, need, kv))                             # (the same as the RAM alone)
+        self.assertLess(maya.apu_context(160, 188, need, kv, linux=True) or 0, maya.apu_context(160, 188, need, kv))
+        g53 = ("download", "GLM-5.3-Maya-XS")
+        halo = {"backend": "hip", "gpus": [{"index": 0, "name": "AMD Radeon(TM) 8065S", "arch": "gfx1151",
+                                            "vram_gb": 160}]}
+        # (the measured Halo was on Windows: its 160 GB carve-out beside ~32 GB RAM)
+        with patch.object(maya, "mem_gb", return_value=(31.6, 20.0)), patch.object(maya, "WIN", True):
+            self.assertEqual(self.offered(g53, halo), {"contexts": maya.CONTEXTS, "recommended": 32768})
+            rec, line = maya.g53_apu_context(halo, {"kv_bytes": kv, "parallel": 1}, "GLM-5.3-Maya-XS", maya.CONTEXTS)
+            self.assertEqual(rec, 32768)
+            self.assertIn("32K recommended", line)
+            self.assertNotIn("\n", line)
+            # an explicit --context wins (choose_context returns it), and the setup says what it costs here
+            a = SimpleNamespace(**{**vars(self.a), "models_dir": None, "context": 131072})
+
+            class Stop(Exception):
+                pass
+            with Quiet() as q, patch.object(maya, "choose_family", return_value="glm"), \
+                    patch.object(maya, "check_pc", return_value=halo), patch.object(maya, "configs", return_value=[]), \
+                    patch.object(maya, "choose_model", return_value=g53), \
+                    patch.object(maya, "choose_draft", side_effect=Stop), self.assertRaises(Stop):
+                maya.set_up(a, {})
+            self.assertIn("context: 131072 tokens", q.text)
+            self.assertIn("128K context's cache pushes experts to the SSD", q.text)
+            self.assertNotIn("32K recommended", q.text)
+        # a discrete card: as before
+        one = {"backend": "cuda", "gpus": [{"index": 0, "name": "V100", "vram_gb": 32}]}
+        self.assertEqual(maya.g53_apu_context(one, {"kv_bytes": kv, "parallel": 1}, None, maya.CONTEXTS), (None, None))
 
     def test_a_cache_plan_as_written(self):
         """The cache format, the reserve and --parallel g53_contexts counts are those write_config writes: an --env FP16
@@ -327,10 +425,45 @@ class Download(unittest.TestCase):
             return default
 
         with tempfile.TemporaryDirectory() as t, \
-                patch.object(maya, "choose", side_effect=choose), patch.object(maya.S, "gpus", return_value=[]):
+                patch.object(maya, "choose", side_effect=choose), patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya.S, "amd_gpus", return_value=[]), \
+                patch.object(maya, "mem_gb", return_value=(512.0, 500.0)):
             got = maya.choose_model(SimpleNamespace(backend=backend, model_dir=None, gguf_dir=None, model=None,
                                                     yes=True), Path(t), {})
         return got, seen["rows"], seen["default"]
+
+    def part_rows(self, part: str) -> tuple:
+        seen = {}
+
+        def choose(title, intro, rows, default, yes):
+            seen.update(title=title, rows=rows, default=default)
+            return default
+
+        with tempfile.TemporaryDirectory() as t,                 patch.object(maya, "choose", side_effect=choose), patch.object(maya.S, "gpus", return_value=[]),                 patch.object(maya.S, "amd_gpus", return_value=[]),                 patch.object(maya, "mem_gb", return_value=(512.0, 500.0)):
+            got = maya.choose_model(SimpleNamespace(backend="cuda", model_dir=None, gguf_dir=None, model=None,
+                                                    yes=True, glm_part=part), Path(t), {})
+        return got, seen
+
+    def test_the_model_menus_two_rows(self):
+        """The model menu has a row of its own for GLM-5.3 (744B); each row's next question lists that model's files
+        only, and defaults to one of them."""
+        got, seen = self.part_rows("glm53")
+        self.assertEqual(seen["title"], "Which GLM-5.3 (744B)?")
+        self.assertTrue(all("744B" in r[0] for r in seen["rows"]), [r[0] for r in seen["rows"]])
+        self.assertEqual(got[0], "download")
+        self.assertIn(got[1], maya.G53_MODELS)
+        got, seen = self.part_rows("flash")
+        self.assertEqual(seen["title"], "Which GLM-5.3-Flash?")
+        self.assertFalse(any("744B" in r[0] for r in seen["rows"]))
+        self.assertIn(got[1], maya.MODELS)
+        rows = []
+        a = SimpleNamespace(model=None, gguf_dir=None, draft=None, model_dir=None, yes=True)
+        with patch.object(maya, "choose", side_effect=lambda t, i, o, d, y, *x: rows.extend(o) or 2), \
+                patch.object(maya.S, "gpus", return_value=[]):
+            self.assertEqual(maya.choose_family(a, {}), "glm")                      # (row 3: GLM-5.3 (744B))
+        self.assertEqual(a.glm_part, "glm53")
+        self.assertEqual([r[0] for r in rows][:3], ["Qwen4-35B-A3B", "GLM-5.3-Flash", "GLM-5.3 (744B)"])
+        self.assertIn("Maya-XS (170 GB)", rows[2][2])
 
     def test_the_list(self):
         flash = [q for q in maya.MODELS if q not in maya.MODELS_BY_HAND]
@@ -371,6 +504,30 @@ class Download(unittest.TestCase):
         self.assertNotIn("tok/s", note)
         self.assertNotIn("this PC", maya.g53_memory_note())
         self.assertIn("about 176 GB of VRAM and RAM together", maya.g53_memory_note(quant="GLM-5.3-Maya-XS"))
+
+
+class DraftingLine(unittest.TestCase):
+    """The setup's drafting line says what the engine does (glm_mtp.cu mtp_decode_wanted): off on one discrete GPU."""
+    G = ("download", "GLM-5.3-Maya-XS")
+
+    def test_one_gpu_is_off(self):
+        line = maya.g53_drafting_line({"backend": "cuda", "gpus": [{"vram_gb": 32}]}, self.G, "mtp")
+        self.assertIn("drafting: off on this PC", line)
+        self.assertNotIn("the MTP block:", line)
+
+    def test_two_gpus_draft(self):
+        pc = {"backend": "cuda", "gpus": [{"vram_gb": 32}, {"vram_gb": 32}]}
+        self.assertEqual(maya.g53_drafting_line(pc, self.G, "mtp"), "drafting: the MTP block")
+
+    def test_dflash2_and_metal_unchanged(self):
+        self.assertIn("DFlash2", maya.g53_drafting_line({"backend": "cuda", "gpus": [{}]}, self.G, "dflash2"))
+        self.assertEqual(maya.g53_drafting_line({"backend": "metal", "gpus": [{}]}, self.G, "mtp"),
+                         "drafting: the MTP block")
+
+    def test_apu_says_it_is_measured(self):
+        with patch.object(maya, "hip_unified_memory", return_value=True):
+            line = maya.g53_drafting_line({"backend": "hip", "gpus": [{}]}, self.G, "mtp")
+        self.assertIn("speed calibration", line)
 
 
 if __name__ == "__main__":

@@ -40,6 +40,14 @@ IDS = {
     "deepseek-maya-m": ("deepseek", "maya-m", "DeepSeek V4.1 · Maya-M"),
     "minimax-maya-xs": ("minimax", "gguf-xs", "MiniMax M3.1 · Maya-XS"),
     "minimax-maya-s": ("minimax", "gguf-s", "MiniMax M3.1 · Maya-S"),
+    "hy4-flash-maya-xs": ("hy4", "maya-xs", "Hy4-Flash · Maya-XS"),
+    "hy4-flash-maya-s": ("hy4", "maya-s", "Hy4-Flash · Maya-S"),
+    "hy4-flash-maya-m": ("hy4", "maya-m", "Hy4-Flash · Maya-M"),
+    "hy4-flash-maya-l": ("hy4", "maya-l", "Hy4-Flash · Maya-L"),
+    # (Ling-3.2-air: Maya-M and Maya-L are named here and offered once their files exist - tools/test_setup_ling.py)
+    "ling-3.2-air-maya-s": ("ling", "maya-s", "Ling-3.2-air · Maya-S"),
+    "ling-3.2-air-maya-m": ("ling", "maya-m", "Ling-3.2-air · Maya-M"),
+    "ling-3.2-air-maya-l": ("ling", "maya-l", "Ling-3.2-air · Maya-L"),
 }
 
 
@@ -311,7 +319,8 @@ class MiniMaxFiles(unittest.TestCase):
         m["files"] = {n: 1000 + i for i, n in enumerate(m["files"])}
         quiet = [patch.object(maya, k, lambda *a, **kw: None) for k in ("ok", "warn", "step")]
         with tempfile.TemporaryDirectory() as d, patch.object(maya, "mm3_gguf_entry", return_value=m), \
-                patch.object(maya, "rotational", return_value=False):
+                patch.object(maya, "rotational", return_value=False), \
+                patch.object(maya, "sha256_checked", return_value=True):   # (empty stand-ins: the names only, #672)
             for p in quiet:
                 p.start()
             try:
@@ -402,6 +411,43 @@ class QwenNames(unittest.TestCase):
         self.assertEqual(Q.shown("qwen"), "Qwen-3.8-Flash-Next (CYBER-FROST)")
         self.assertEqual(Q.config_stem("qwen", "q5_k_m"), "maya-cyber-frost")
         self.assertEqual(Q.config_stem("qwen", "ud-iq2_xs"), "maya-qwen-ud-iq2_xs")
+
+
+class Qwen4ThinkingBudget(unittest.TestCase):
+    """Qwen4-35B-A3B (maya-qwen4moe): the thinking budget the server takes from the config - its default (32768: a
+    context past 32K has not been run on the engine yet, serve/models.py CONTEXT_TESTED), the range, and a value the
+    user set (the dashboard's field), which a setup or a switch keeps."""
+
+    def cfg(self, **kw):
+        c = {"exe": "/opt/maya/maya-qwen4moe", "model_name": "qwen4-35b-a3b",
+             "installer": {"family": "qwen4moe", "quant": "UD-Q4_K_XL", "qwen4moe_quant": "ud-q4_k_xl"}}
+        c.update(kw)
+        return c
+
+    def test_the_default(self):
+        c = self.cfg()
+        self.assertEqual(Q.family_of(c), Q.QWEN4)
+        self.assertEqual(Q.default_thinking_budget(c), 32768)
+        self.assertTrue(Q.thinking_budget_is_default(c))
+        self.assertIsNone(Q.thinking_budget_for(c))     # (the old default: a setup writes nothing)
+
+    def test_the_range(self):
+        self.assertEqual(Q.check_thinking_budget(0), 0)
+        self.assertEqual(Q.check_thinking_budget(Q.THINK_BUDGET_MIN), Q.THINK_BUDGET_MIN)
+        self.assertEqual(Q.check_thinking_budget(Q.THINK_BUDGET_MAX), Q.THINK_BUDGET_MAX)   # (the card's 262144)
+        for bad in (1, Q.THINK_BUDGET_MIN - 1, Q.THINK_BUDGET_MAX + 1, 1.5, True, "8192"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    Q.check_thinking_budget(bad)
+
+    def test_a_value_the_user_set_stays(self):
+        c = self.cfg(thinking_budget=4096, installer={**self.cfg()["installer"], "thinking_budget_set": True})
+        self.assertFalse(Q.thinking_budget_is_default(c))
+        self.assertIsNone(Q.thinking_budget_for(c))     # (nothing overwrites it)
+        self.assertEqual(Q.default_thinking_budget(c), 32768)
+
+    def test_an_ik2_config_has_no_default(self):
+        self.assertEqual(Q.default_thinking_budget({"installer": {"family": "ik2"}}), 0)
 
 
 if __name__ == "__main__":

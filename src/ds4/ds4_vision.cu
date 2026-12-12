@@ -18,8 +18,9 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <new>
 
-namespace strata::ds4 {
+namespace maya::ds4 {
 namespace {
 
 #define VK(call)                                                                      \
@@ -188,6 +189,24 @@ bool gemm(cublasHandle_t h, const uint16_t* W, int ldw, const uint16_t* x, int l
     return true;
 }
 
+// the tower's cuBLAS handle and its two streams, each one made where it is missing (a start that failed half way is
+// finished by the next call), the handle on the first stream
+bool make_handles(void*& blas, void*& st, void*& cs, std::string& err) {
+    if (blas == nullptr) {
+        cublasHandle_t h = nullptr;
+        VB(cublasCreate(&h));
+        blas = h;
+    }
+    for (void** p : {&st, &cs})
+        if (*p == nullptr) {
+            cudaStream_t s = nullptr;
+            VK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+            *p = s;
+        }
+    VB(cublasSetStream((cublasHandle_t) blas, (cudaStream_t) st));   // (the workspace: the room's, set by each encode)
+    return true;
+}
+
 }  // namespace
 
 VisionTower::~VisionTower() { release(); }
@@ -205,7 +224,15 @@ void VisionTower::release() {
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (st_) cudaStreamDestroy((cudaStream_t) st_);
     if (cs_) cudaStreamDestroy((cudaStream_t) cs_);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    for (void*& stage : host_stage_) {
+        if (stage) cudaFreeHost(stage);
+        stage = nullptr;
+    }
+    delete[] host_;
+#else
     if (host_) cudaFreeHost(host_);
+#endif
     if (pre_host_) cudaFreeHost(pre_host_);
     cudaSetDevice(cur);
     blas_ = st_ = cs_ = nullptr;
@@ -270,16 +297,25 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
             return false;
         }
     }
-    // the streamed weights, pinned
+    // the streamed weights
     block_n_ = (size_t) 3 * D * D + (size_t) D * D + (size_t) 2 * I * D + (size_t) D * I;
     al1_off_ = block_n_ * g.layers;
     al2_off_ = al1_off_ + (size_t) g.out * D * M * M;
     const size_t host_n = al2_off_ + (size_t) g.out * g.out;
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    // Keep the weight store out of KFD's registered host mappings. Only the two pieces in flight need to be pinned.
+    host_ = new (std::nothrow) uint16_t[host_n];
+    if (host_ == nullptr) {
+        err = "vision: allocating " + std::to_string((host_n * 2) >> 20) + " MiB for host weights failed";
+        return false;
+    }
+#else
     if (cudaHostAlloc((void**) &host_, host_n * 2, cudaHostAllocDefault) != cudaSuccess) {
         host_ = nullptr;
         err = "vision: pinning " + std::to_string((host_n * 2) >> 20) + " MiB of host memory failed";
         return false;
     }
+#endif
     std::vector<int64_t> s;
     for (int l = 0; l < g.layers; ++l) {
         const std::string B = "vision.blocks." + std::to_string(l) + ".";
@@ -379,15 +415,13 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
     n2_.assign(g.layers, nullptr);
     bqkv_.assign(g.layers, nullptr);
     bo_.assign(g.layers, nullptr);
-    cublasHandle_t h = nullptr;
-    VB(cublasCreate(&h));
-    blas_ = h;
-    cudaStream_t st = nullptr, cs = nullptr;
-    VK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    VK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
-    st_ = st;
-    cs_ = cs;
-    VB(cublasSetStream(h, st));   // (the workspace: the room's, set by each encode)
+    // (the cuBLAS handle and the two streams: on AMD made at the first picture - encode - not here: on ROCm a stream
+    // takes one of the GPU's few hardware queues (GPU_MAX_HW_QUEUES, 4), and two made before the engine's own streams
+    // moved those onto shared queues on this GPU - its prompt chunks ~25% slower with the tower loaded, no picture sent.
+    // NVIDIA's streams take no such queue: made here, as before, so the handle's VRAM is taken before the plan)
+#if !defined(MAYA_USE_HIP)
+    if (!make_handles(blas_, st_, cs_, err)) return false;
+#endif
     for (int i = 0; i < 2; ++i) {
         cudaEvent_t a = nullptr, b = nullptr;
         VK(cudaEventCreateWithFlags(&a, cudaEventDisableTiming));
@@ -410,6 +444,8 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, uint8_t* roo
         return false;
     }
     cudaSetDevice(dev_);
+    // (load's note: on AMD made at the first picture, after the engine's streams)
+    if ((blas_ == nullptr || st_ == nullptr || cs_ == nullptr) && !make_handles(blas_, st_, cs_, err)) return false;
     cur_ = room_;
     const bool ok = run(rgb, width, height, room, rows, n_h, n_w, err);
     // every copy and kernel of this encode done before the room goes back to its owner (one that failed half way too)
@@ -447,6 +483,20 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     cudaSetDevice(dev_);
     cublasHandle_t h = (cublasHandle_t) blas_;
     cudaStream_t s = (cudaStream_t) st_, cs = (cudaStream_t) cs_;
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    if (host_stage_[0] == nullptr) {
+        void *first = nullptr, *second = nullptr;
+        VK(cudaHostAlloc(&first, slot_n_ * sizeof(uint16_t), cudaHostAllocDefault));
+        const auto status = cudaHostAlloc(&second, slot_n_ * sizeof(uint16_t), cudaHostAllocDefault);
+        if (status != cudaSuccess) {
+            cudaFreeHost(first);
+            err = std::string("vision: allocating the second host staging buffer: ") + cudaGetErrorString(status);
+            return false;
+        }
+        host_stage_[0] = first;
+        host_stage_[1] = second;
+    }
+#endif
     // the room laid out (load's lay_), the small weights copied in ahead of every kernel on s, cuBLAS's workspace
     auto at = [room](size_t o) { return room + o; };
     pe_w_ = (uint16_t*) at(lay_.pe_w), pe_b_ = (uint16_t*) at(lay_.pe_b), norm_ = (uint16_t*) at(lay_.norm);
@@ -478,7 +528,16 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     auto fetch = [&](size_t i) -> bool {
         const int k = (int) (i % 2);
         VK(cudaStreamWaitEvent(cs, (cudaEvent_t) used_[k], 0));
-        VK(cudaMemcpyAsync(slot_[k], pcs[i].host, pcs[i].n * 2, cudaMemcpyHostToDevice, cs));
+        const void* src = pcs[i].host;
+        const size_t bytes = pcs[i].n * sizeof(uint16_t);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+        // The host can refill once the prior copy finishes. The device slot still waits for its computation above.
+        // encode() drains both streams on return, so the first use of either slot needs no host wait.
+        if (i >= 2) VK(cudaEventSynchronize((cudaEvent_t) copied_[k]));
+        std::memcpy(host_stage_[k], src, bytes);
+        src = host_stage_[k];
+#endif
+        VK(cudaMemcpyAsync(slot_[k], src, bytes, cudaMemcpyHostToDevice, cs));
         VK(cudaEventRecord((cudaEvent_t) copied_[k], cs));
         return true;
     };
@@ -570,4 +629,4 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     return true;
 }
 
-}  // namespace strata::ds4
+}  // namespace maya::ds4

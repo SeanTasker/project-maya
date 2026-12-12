@@ -1,21 +1,24 @@
 """Exercise CMake's actual architecture parser without enabling a compiler."""
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+CMAKE = shutil.which("cmake")
 
 
+@unittest.skipIf(CMAKE is None, "CMake is not on PATH: these tests run CMake's own parser (cmake -P)")
 class HipArchitectureTests(unittest.TestCase):
     def probe(self, value):
         # Run the same validation/normalization code used before enable_language.
         source = (ROOT / "cmake/hip_backend.cmake").read_text().split("enable_language(HIP)")[0]
-        source += '\nmessage(STATUS "compiler=${CMAKE_HIP_ARCHITECTURES};runtime=${STRATA_HIP_ARCHS}")\n'
+        source += '\nmessage(STATUS "compiler=${CMAKE_HIP_ARCHITECTURES};runtime=${MAYA_HIP_ARCHS}")\n'
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "probe.cmake"
             script.write_text("cmake_minimum_required(VERSION 3.24)\n" + source)
-            return subprocess.run(["cmake", f"-DCMAKE_HIP_ARCHITECTURES={value}", "-P", str(script)],
+            return subprocess.run([CMAKE, f"-DCMAKE_HIP_ARCHITECTURES={value}", "-P", str(script)],
                                   capture_output=True, text=True)
 
     def test_single(self):
@@ -37,8 +40,13 @@ class HipArchitectureTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("compiler=gfx1100:xnack-;gfx1201;gfx1151;runtime=gfx1100,gfx1201,gfx1151", r.stdout)
 
+    def test_gfx90a_wave64_accepted(self):
+        r = self.probe("gfx90a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("compiler=gfx90a;runtime=gfx90a", r.stdout)
+
     def test_rejects_unsupported_and_prefix_matches(self):
-        for value in ("gfx12010", "gfx90a", "gfx1100;gfx1036"):
+        for value in ("gfx12010", "gfx900", "gfx1100;gfx1036"):
             with self.subTest(value=value):
                 self.assertNotEqual(self.probe(value).returncode, 0)
 

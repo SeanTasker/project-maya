@@ -4,7 +4,7 @@
 
 #include <cstdio>
 
-namespace d = strata::ds4;
+namespace d = maya::ds4;
 
 static int fails = 0;
 #define CHECK(c)                                                       \
@@ -70,6 +70,11 @@ int main() {
         CHECK(d::ring_slots(12.3 * GB, x3full, 28 * GB, 4) == 28);   // (1.03 ms on PCIe 3 x16: the link-sized batch, 7)
         CHECK(d::ring_slots(7.9 * GB, x3full, 28 * GB, 4) == 4);     // (under 8 GB/s: one a batch, as before)
         CHECK(d::ring_slots(12.3 * GB, x3full, 28 * GB, 4, 1e300) == 4);   // (MAYA_DS4_RING_FAST_LINK=0: one a batch)
+        {   // #1143: 6.4 MB experts on links that read 6.4-6.8 GB/s from one start to the next: one answer for all of them
+            const size_t x3 = 6400000;
+            for (double g = 6.45; g <= 6.81; g += 0.1) CHECK(d::ring_slots(g * GB, x3, 28 * GB, 4) == 40);
+            CHECK(d::ring_slots(5.6 * GB, x3, 28 * GB, 4) == 4);   // (1.14 ms an expert: still one a batch)
+        }
         CHECK(d::ring_slots(25 * GB, l40s, 30 * GB, 4) == 20);     // (PCIe 4 x16, big blobs: 400 MB, as before)
         CHECK(d::ring_slots(11.5 * GB, v100, 1 * GB, 4) == 8);     // (1 GB of room: 62 MB, 2 a batch)
         CHECK(d::ring_slots(11.5 * GB, v100, 0.01 * GB, 4) == 4);  // (at least one a batch)
@@ -84,6 +89,31 @@ int main() {
         CHECK(!d::copy_all_auto(195 * GB, 200 * GB, spare, true, 1));
         CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, false, 0));
         CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, true, 0));
+    }
+    {   // --mmap-experts auto, a part: when not all fit with the spare and the RAM holds at least part_min of them
+        const double GB = 1e9, spare = 8.0 * (1ull << 30), m = d::kAutoPartMin;
+        CHECK(d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, false, -1));    // (#1075: 128 GB, one R9700)
+        CHECK(d::copy_part_auto(116.9 * GB, 120.0 * GB, spare, m, false, -1));    // (fits, but not with the spare)
+        CHECK(!d::copy_part_auto(116.9 * GB, 130.0 * GB, spare, m, false, -1));   // (all of them: copy_all_auto's)
+        CHECK(!d::copy_part_auto(116.9 * GB, 50.0 * GB, spare, m, false, -1));    // (64 GB: a small part, none)
+        CHECK(!d::copy_part_auto(116.9 * GB, 20.0 * GB, spare, m, false, -1));    // (32 GB)
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, true, -1));    // (integrated GPU)
+        CHECK(d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, true, 1));
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, false, 0));
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, 1.01, false, -1));   // (above 1: never a part)
+        CHECK(!d::copy_part_auto(116.9 * GB, 120.0 * GB, spare, 1.01, false, -1));   // (above 1 even when can > all)
+        CHECK(d::copy_part_auto(116.9 * GB, 50.0 * GB, spare, 0.4, false, -1));
+        CHECK(!d::copy_part_auto(0, 50.0 * GB, spare, m, false, -1));
+        CHECK(!d::copy_part_auto(116.9 * GB, 0.0, spare, 0.0, false, -1));
+        CHECK(d::copy_part_min(nullptr) == m);
+        CHECK(d::copy_part_min("") == m);
+        CHECK(d::copy_part_min("abc") == m);
+        CHECK(d::copy_part_min("0.5x") == m);
+        CHECK(d::copy_part_min("-0.1") == m);
+        CHECK(d::copy_part_min("nan") == m);
+        CHECK(d::copy_part_min("0") == 0.0);
+        CHECK(d::copy_part_min("0.85") == 0.85);
+        CHECK(d::copy_part_min("1.01") == 1.01);
     }
     {   // the huge-page arena: unset -> only when the reserved pool holds every copy; 0 / 1 force it
         const uint64_t GiB = 1ull << 30, page = 2ull << 20, need = 150 * GiB;
@@ -105,6 +135,16 @@ int main() {
         CHECK(d::uma_free(55 * GiB, tot, unknown, head) == 55 * GiB);      // (MemAvailable not known)
         CHECK(d::uma_free(55 * GiB, tot, 5 * GiB, head) == 55 * GiB);      // (less than the headroom)
         CHECK(d::uma_free(55 * GiB, 100 * GiB, 200 * GiB, head) == 100 * GiB);
+    }
+    {   // #794: the pin took a GPU's room - near empty after it, or its free read failed after a good one
+        CHECK(d::pin_took_vram(1412, 0, 256));       // (the reports: ~1.4 GB free without the pin, 0 with it)
+        CHECK(d::pin_took_vram(1412, -1, 256));      // (the read failed after the pin)
+        CHECK(d::pin_took_vram(256, 255, 256));
+        CHECK(!d::pin_took_vram(1412, 1400, 256));   // (a few MiB less: not the failure)
+        CHECK(!d::pin_took_vram(1412, 300, 256));
+        CHECK(!d::pin_took_vram(200, 0, 256));       // (already near empty before: not the pin's doing)
+        CHECK(!d::pin_took_vram(-1, 0, 256));        // (nothing to compare with)
+        CHECK(!d::pin_took_vram(1412, 0, 0));        // (the check off)
     }
     if (fails == 0) std::printf("ds4 prompt / memory rules: ok\n");
     return fails == 0 ? 0 : 1;
