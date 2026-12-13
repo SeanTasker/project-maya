@@ -3827,6 +3827,8 @@ class Service:
         it.  With neither hook configured this does nothing."""
         if not (self.hook_idle_cmd or self.hook_wake_cmd):
             return
+        if getattr(self, "_hooks_thread", None) is not None:   # (as start_queue_watch: one watcher is enough)
+            return
 
         def loop():
             while True:
@@ -3834,7 +3836,10 @@ class Service:
                 try:
                     with self.status_lock:
                         busy = self.status.get("busy") or self.status.get("queued")
-                    if busy or self.active or self.fifo.waiting():
+                    # locked(): a request between its admission and its status (it holds its FIFO place while its
+                    # engine starts - the first request's load, one after an idle unload - or is served) is activity
+                    # too, whatever the clock says: this is what kept the idle hook from firing over a long load
+                    if busy or self.active or self.fifo.waiting() or self.fifo.locked():
                         self.hooks_asleep = False       # a request came: the next idle period starts when it ends
                         continue
                     if self.hooks_asleep or not self.hook_idle_cmd \
@@ -3848,7 +3853,8 @@ class Service:
                     self.hooks_asleep = True
                     self._run_hook("idle", timeout=HOOK_RUN_TIMEOUT_S)
 
-        threading.Thread(target=loop, daemon=True, name="strata-hooks").start()
+        self._hooks_thread = threading.Thread(target=loop, daemon=True, name="strata-hooks")
+        self._hooks_thread.start()
 
     def note_wake(self):
         """A request is about to queue: it ends the idle period, so the state re-arms here, and if the server had gone
@@ -5722,11 +5728,11 @@ class Service:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
-        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
-        self.note_wake()   # a request after an idle period runs the wake hook first (at most HOOK_WAKE_TIMEOUT_S)
-
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
         hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
+        with self.status_lock:
+            self.last_request_at = time.time()   # the request is in: the idle clock runs from here, not the last answer
+        self.note_wake()   # a request after an idle period runs the wake hook first (at most HOOK_WAKE_TIMEOUT_S)
         answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
         if getattr(self.template, "deepseek", False) and self.think_end_id is not None:
             answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)

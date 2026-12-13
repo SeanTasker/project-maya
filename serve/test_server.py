@@ -3595,6 +3595,51 @@ class Hooks(unittest.TestCase):
         self.assertFalse(self.svc.hooks_asleep)
         self.assertEqual(mark.read_text(), "")           # ... and the idle script did not fire over it
 
+    def test_no_idle_hook_while_the_engine_loads(self):
+        """Issue from the server: the first request came while the engine was still starting (or one after an idle
+        unload was loading again): nothing else says busy yet - the status turns only at the engine grab - and the
+        idle clock still counted from the server's start.  The load is activity: the idle hook must wait."""
+        mark = self.marker("idle")
+        wake = self.marker("wake")
+        self.svc.last_request_at = None                   # the server's first request
+        self.svc.hooks_asleep = True                      # the startup idle already fired
+        self.svc.hook_idle_cmd = f"echo idle >> '{mark}'"
+        self.svc.hook_wake_cmd = f"echo wake >> '{wake}'"
+        self.svc.start_hooks()
+        old_ensure = self.svc.ensure_engine
+        def slow_load():                                  # the caller holds its FIFO place while this runs
+            time.sleep(2.5)
+            old_ensure()
+        self.svc.ensure_engine = slow_load
+        self.addCleanup(setattr, self.svc, "ensure_engine", old_ensure)
+        self.assertEqual(self.post(), 200)
+        self.assertEqual(wake.read_text().splitlines(), ["wake"])   # the request woke the server
+        self.assertEqual(mark.read_text(), "")                      # ... and the load was not idle
+        self.assertFalse(self.svc.hooks_asleep)
+
+    def test_no_idle_hook_while_a_request_is_served_or_in_line(self):
+        """Prompt processing, thinking, writing the answer and the queue in front of them are all activity: with a
+        request at the engine and one waiting behind it, no idle hook fires however small the threshold."""
+        mark = self.marker("idle")
+        self.svc.hook_idle_cmd = f"echo idle >> '{mark}'"
+        self.svc.last_request_at = time.time()            # a request has just finished
+        self.svc.start_hooks()
+        engine = self.svc.engine
+        old_generate = engine.generate
+        def slow(ids, max_new, sampling, cancel, embeddings=None):
+            time.sleep(2.5)
+            yield from old_generate(ids, max_new, sampling, cancel, embeddings)
+        engine.generate = slow
+        self.addCleanup(setattr, engine, "generate", old_generate)
+        first = threading.Thread(target=lambda: results.append(self.post()), daemon=True)
+        results: list[int] = []
+        first.start()
+        time.sleep(1.0)                                   # the first request holds the engine now
+        self.assertEqual(self.post(), 200)                # the second queues behind it, then is served
+        first.join(timeout=30)
+        self.assertEqual(results, [200])
+        self.assertEqual(mark.read_text(), "")
+
     def test_wake_hook_runs_once_and_before_the_request(self):
         mark = self.marker("wake")
         self.svc.hook_wake_cmd = f"echo wake >> '{mark}'"

@@ -313,8 +313,9 @@ the config, `maya-<model>.json`:
 ```
 
 (`--hook-idle`, `--hook-wake` and `--hook-idle-after` on the server's command line do the same.) After
-`hook_idle_after` seconds with no request running or waiting, the idle hook runs once - the model stays loaded, only
-the GPUs are turned down. The first request that ends such an idle period runs the wake hook first and waits for it
+`hook_idle_after` seconds with no request in the server's hands - none running, none waiting in line, none still
+loading its engine - the idle hook runs once; the model stays loaded, only the GPUs are turned down. The first request
+that ends such an idle period runs the wake hook first and waits for it
 for at most 30 seconds, so its prompt is not read at minimum clocks. Then the cycle starts again: the idle hook fires
 once per idle period, and a request re-arms it. `0` fires the idle hook as soon as the server is idle; 300 is the
 default, long enough that the pauses of an agent session do not flap the GPUs up and down.
