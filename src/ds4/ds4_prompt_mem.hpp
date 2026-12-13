@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::ds4 {
+namespace maya::ds4 {
 
 // a 0 / 1 switch: -1 when it is not set (or empty), else whether it is non-zero
 inline int tri_of(const char* v) { return v == nullptr || *v == 0 ? -1 : std::atoi(v) != 0; }
@@ -59,6 +59,11 @@ inline int staging_ring_mb(double room_bytes) {
 // parts)
 constexpr double kRingBatchS = 0.010;
 constexpr double kRingSlowS = 0.001;
+// (1.1 ms where the link rule applies (a link under slow_bps): the link is measured at each start and reads 0.1-0.2 GB/s
+// apart from one start to the next, so a card whose expert took ~1.0 ms flipped between the link-sized batch and one
+// a batch (#1143: 6.4 MB over 6.5-6.7 GB/s, 40 slots read a 29.7K prompt in 22.6 s, 4 slots in 27.2 s).  Every
+// measured case for one a batch is at 1.15 ms or more.  slow_bps off (MAYA_DS4_RING_FAST_LINK=0) keeps kRingSlowS.)
+constexpr double kRingSlowBandS = 0.0011;
 constexpr double kRingSlowBps = 8e9;
 constexpr int kRingMaxMB = 400;
 inline int ring_slots(double link, size_t stride, double room, int parts, double slow_bps = kRingSlowBps) {
@@ -66,7 +71,7 @@ inline int ring_slots(double link, size_t stride, double room, int parts, double
     const double cap_b = std::min((double) ((size_t) kRingMaxMB << 20), room > 0 ? room / 16.0 : 1e300);
     const int cap = std::max(1, (int) (cap_b / (double) stride) / parts);   // (batches of the cap)
     const int want = link <= 0 ? cap
-                   : (double) stride / link >= kRingSlowS && link < slow_bps ? 1
+                   : (double) stride / link >= (slow_bps < 1e200 ? kRingSlowBandS : kRingSlowS) && link < slow_bps ? 1
                    : (int) (link * kRingBatchS / (double) stride);
     return std::max(1, std::min(cap, want)) * parts;
 }
@@ -77,6 +82,28 @@ inline int ring_slots(double link, size_t stride, double room, int parts, double
 inline bool copy_all_auto(double all, double can, double spare, bool integrated, int force) {
     if (force == 0 || (integrated && force < 0)) return false;
     return all + spare <= can;
+}
+
+// ---- --mmap-experts auto when not all of them fit (copy_all_auto false): the most-routed part copied, sized as
+// --mmap-experts off sizes it, when the RAM the process can get holds at least `part_min` of the CPU lane's bytes.  A
+// part copied cost decode on 32 / 64 GB of RAM (#339) - a small share of the experts there, the rest read from the SSD
+// beside copies that took the page cache's room; with most of them in RAM the SSD reads are few and every turn's prompt
+// is read sooner (#1075: 128 GB, 111.3 of 116.9 GB copied, first tokens 7-20 % sooner, decode the same).  Not beside an
+// integrated GPU, nor with DS4_COPY_ALL=0 (force as in copy_all_auto); part_min above 1 turns it off
+constexpr double kAutoPartMin = 0.80;
+// parse MAYA_DS4_COPY_PART_MIN: empty, unreadable, negative or NaN keeps kAutoPartMin
+inline double copy_part_min(const char* v) {
+    if (v == nullptr || *v == '\0') return kAutoPartMin;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    if (end == v) return kAutoPartMin;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' || !(x >= 0.0) || x != x) return kAutoPartMin;
+    return x;
+}
+inline bool copy_part_auto(double all, double can, double spare, double part_min, bool integrated, int force) {
+    if (force == 0 || (integrated && force < 0) || all <= 0 || can <= 0 || part_min > 1.0) return false;
+    return all + spare > can && can >= part_min * all;
 }
 
 // ---- the copies on explicit huge pages: env DS4_COPY_HUGETLB (-1 unset, 0 off, 1 on); pool: the free bytes of the
@@ -109,4 +136,4 @@ inline bool pin_took_vram(long long pre, long long post, long long floor_mib) {
     return pre >= floor_mib && post < floor_mib;
 }
 
-}  // namespace strata::ds4
+}  // namespace maya::ds4

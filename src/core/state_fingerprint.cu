@@ -1,11 +1,11 @@
 // The fingerprint of each chunk of a device byte range, the same value as statecache::fingerprint on the host:
 // the sum, mod 2^64, of mix(word ^ index * golden) over the chunk's 8-byte words (a zero-padded last word) plus
 // mix(chunk length). Addition commutes, so the block-wide sum is the same in any order.
-#include "strata/core/state_io.hpp"
+#include "maya/core/state_io.hpp"
 
 #include <cuda_runtime.h>
 
-namespace strata::core::statecache {
+namespace maya::core::statecache {
 namespace {
 __device__ __host__ inline uint64_t mix(uint64_t z) {
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -52,4 +52,4 @@ bool device_fingerprints(const void* data, uint64_t bytes, size_t chunk, std::ve
     if (!ok) { out.clear(); error = "state fingerprint kernel failed"; }
     return ok;
 }
-}  // namespace strata::core::statecache
+}  // namespace maya::core::statecache

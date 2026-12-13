@@ -1,4 +1,4 @@
-#include "strata/core/state_cache.hpp"
+#include "maya/core/state_cache.hpp"
 
 #include <chrono>
 #include <atomic>
@@ -12,7 +12,7 @@
 #include <cstring>
 #include <thread>
 
-namespace sc = strata::core::statecache;
+namespace sc = maya::core::statecache;
 using sc::Bytes;
 
 void check(bool value, const char* message) {

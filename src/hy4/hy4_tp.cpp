@@ -1,5 +1,6 @@
 // src/hy4/hy4_tp.cpp - maya-hy4's tensor parallel: the host's threads (see hy4_tp.hpp).
 #include "hy4_tp.hpp"
+#include "hy4_tp_affinity.hpp"
 #include "hy4_lane.hpp"
 
 #include <algorithm>
@@ -13,7 +14,9 @@
 #include <sstream>
 #include <string>
 
+#if !defined(HY4_TP_HOST_ONLY)
 #include <cuda_runtime.h>
+#endif
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -104,10 +107,9 @@ void Crew::wait() {
 // ---------------------------------------------------------------- Summer
 namespace {
 constexpr size_t kTile = 1024;   // (values a pass of the parts: an accumulator in L1)
-const size_t kPerThread = [] {   // (values a thread takes at least: below it fewer threads join)
-    const char* e = std::getenv("HY4_SUM_PER");
-    return e ? (size_t) std::atol(e) : (size_t) 2048;
-}();
+const char* const kPerEnv = std::getenv("HY4_SUM_PER");
+const size_t kPerThread = kPerEnv ? (size_t) std::atol(kPerEnv) : (size_t) 2048;   // (values a thread takes at least:
+                                                                                    //  below it fewer threads join)
 constexpr double kSpinS = 0.005;      // (a helper spins this long after its last sum, then sleeps)
 constexpr size_t kAddTeam = 65536;    // (add(): values from which the helpers join)
 }  // namespace
@@ -116,7 +118,7 @@ Summer::Summer(int helpers, const std::vector<int>& cpus) {
     for (int h = 1; h <= helpers; ++h)
         th_.emplace_back([this, h, cpus] {
             pin_to(cpus);
-            unsigned seen = gen_.load();
+            unsigned seen = 0;
             auto last = std::chrono::steady_clock::now();
             for (;;) {
                 const unsigned gg = gen_.load(std::memory_order_acquire);
@@ -395,9 +397,12 @@ void Summer::sum(float* dst, const float* parts, int n_parts, size_t stride, siz
     n_ = n;
     go(n);
 }
+void Summer::windows_solo(bool on) {
+    solo_ = on && kPerEnv == nullptr;   // (HY4_SUM_PER, when set, decides alone)
+}
 void Summer::go(size_t n) {
     const int threads = (int) th_.size() + 1;
-    if (th_.empty() || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
+    if (th_.empty() || (mode_ == 4 && solo_) || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
         per_ = n;
         run(0, n);
         return;
@@ -416,7 +421,7 @@ void Summer::go(size_t n) {
 
 // ---------------------------------------------------------------- NUMA
 int gpu_numa_node(int dev) {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(HY4_TP_HOST_ONLY)
     char bus[64] = {0};
     if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) {
         cudaGetLastError();
@@ -441,13 +446,9 @@ std::vector<int> node_cpus(int node) {
     std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
     std::string s;
     if (!std::getline(f, s)) return v;
-    std::stringstream ss(s);
-    std::string part;
-    while (std::getline(ss, part, ',')) {
-        const size_t d = part.find('-');
-        const int a = std::atoi(part.c_str()), b = d == std::string::npos ? a : std::atoi(part.c_str() + d + 1);
-        for (int c = a; c <= b; ++c) v.push_back(c);
-    }
+    v = tp_affinity::parse_cpulist(s);
+    cpu_set_t allowed;
+    if (tp_affinity::inherited_affinity_mask(allowed)) v = tp_affinity::filter_cpus(v, true, allowed);
 #else
     (void) node;
 #endif
@@ -472,11 +473,11 @@ void unbind_memory() {
 void pin_to(const std::vector<int>& cpus) {
 #if defined(__linux__)
     if (cpus.empty()) return;
+    cpu_set_t allowed;
+    const bool has_mask = tp_affinity::inherited_affinity_mask(allowed);
     cpu_set_t set;
-    CPU_ZERO(&set);
-    for (int c : cpus)
-        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
-    (void) pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    if (tp_affinity::make_affinity_set(cpus, has_mask, allowed, set))
+        (void) pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 #else
     (void) cpus;
 #endif

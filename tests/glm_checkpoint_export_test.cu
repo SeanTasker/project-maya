@@ -1,4 +1,4 @@
-#include "strata/kernels/glm_batch.hpp"
+#include "maya/kernels/glm_batch.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace gb = strata::kernels::glmb;
+namespace gb = maya::kernels::glmb;
 void ck(cudaError_t result) { if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result)); }
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 template<class T> struct Device {

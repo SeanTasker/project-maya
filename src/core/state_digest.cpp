@@ -1,4 +1,4 @@
-#include "strata/core/state_cache.hpp"
+#include "maya/core/state_cache.hpp"
 
 #include <array>
 #include <bit>
@@ -9,7 +9,7 @@
 #include <openssl/evp.h>
 #endif
 
-namespace strata::core::statecache {
+namespace maya::core::statecache {
 std::string content_digest(const void* data, size_t bytes) {
     std::array<uint8_t, 32> digest{};
 #ifdef STRATA_STATE_OPENSSL
@@ -66,4 +66,4 @@ std::string content_digest(const void* data, size_t bytes) {
     }
     return result;
 }
-}  // namespace strata::core::statecache
+}  // namespace maya::core::statecache

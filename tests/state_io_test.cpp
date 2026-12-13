@@ -1,4 +1,4 @@
-#include "strata/core/state_io.hpp"
+#include "maya/core/state_io.hpp"
 
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -7,7 +7,7 @@
 #include <chrono>
 #include <tuple>
 
-namespace sc = strata::core::statecache;
+namespace sc = maya::core::statecache;
 
 void require(bool ok, const std::string& why) { if (!ok) throw std::runtime_error(why); }
 int main() {

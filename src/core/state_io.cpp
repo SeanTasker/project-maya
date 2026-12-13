@@ -1,4 +1,4 @@
-#include "strata/core/state_io.hpp"
+#include "maya/core/state_io.hpp"
 
 #include <cuda_runtime.h>
 
@@ -11,7 +11,7 @@
 #include <mutex>
 #include <new>
 
-namespace strata::core::statecache {
+namespace maya::core::statecache {
 namespace {
 std::mutex staging_mutex;
 struct Transfer {
@@ -234,4 +234,4 @@ bool restore_memory(const std::vector<MemoryRegion>& memory, const std::vector<R
     }
     return true;
 }
-}  // namespace strata::core::statecache
+}  // namespace maya::core::statecache

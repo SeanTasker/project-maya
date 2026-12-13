@@ -1,5 +1,5 @@
-#include "strata/core/glm_dflash.hpp"
-#include "strata/core/glm_model.hpp"
+#include "maya/core/glm_dflash.hpp"
+#include "maya/core/glm_model.hpp"
 
 #include <cuda_runtime.h>
 #include <chrono>
@@ -9,7 +9,7 @@
 #include <map>
 #include <stdexcept>
 
-namespace sc = strata::core::statecache;
+namespace sc = maya::core::statecache;
 void need(bool ok, const std::string& message) { if (!ok) throw std::runtime_error(message); }
 std::map<std::string, std::string> digests(const std::vector<sc::RegionSource>& sources) {
     std::map<std::string, std::string> result;
@@ -23,7 +23,7 @@ std::map<std::string, std::string> digests(const std::vector<sc::RegionSource>& 
 int main(int argc, char** argv) {
     if (argc != 2) { std::fprintf(stderr, "usage: dflash_state_cache_test NATIVE_SMALL_DFLASH_GGUF\n"); return 2; }
     try {
-        strata::core::GlmDflash draft; std::string error;
+        maya::core::GlmDflash draft; std::string error;
         constexpr int E = 1024, V = 512;
         need(draft.load(argv[1], 0, error) && draft.bind(E, V, 2, error), error);
         const int64_t n = draft.ring_size()+17;

@@ -1,4 +1,4 @@
-#include "strata/core/glm_model.hpp"
+#include "maya/core/glm_model.hpp"
 
 #include <cuda_runtime.h>
 #include <chrono>
@@ -8,12 +8,12 @@
 #include <filesystem>
 #include <stdexcept>
 
-namespace sc = strata::core::statecache;
+namespace sc = maya::core::statecache;
 void need(bool ok, const std::string& why) { if (!ok) throw std::runtime_error(why); }
 int main(int argc, char** argv) {
     if (argc != 2) { std::fprintf(stderr, "usage: glm_state_cache_test PACK\n"); return 2; }
     try {
-        strata::core::Glm5Model model;
+        maya::core::Glm5Model model;
         std::string error;
         need(model.load_pack_env(argv[1], 256, error), error);
         need(model.fast(), "native fast path required");

@@ -1,4 +1,4 @@
-#include "strata/core/state_cache.hpp"
+#include "maya/core/state_cache.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -33,7 +33,7 @@
 #include <unistd.h>
 #endif
 
-namespace strata::core::statecache {
+namespace maya::core::statecache {
 namespace {
 struct Elapsed {   // adds the wall time of a scope to a counter
     double& total;
@@ -1166,4 +1166,4 @@ bool Commit::exact(uint64_t& endpoint) const {
     endpoint = start + accepted; return true;
 }
 
-}  // namespace strata::core::statecache
+}  // namespace maya::core::statecache
