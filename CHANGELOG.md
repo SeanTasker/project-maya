@@ -4,6 +4,10 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## Unreleased
+
+- **Power hooks for idle GPUs (opt-in):** `"hook_idle"` and `"hook_wake"` in the config (`--hook-idle` / `--hook-wake` on the command line) run a shell script once the server has spent `"hook_idle_after"` seconds without a request running or waiting (default 300), and another one when the first request ends such an idle period. Cards that hold their power up while a CUDA context is open (a V100 idles at 50 W or so per card instead of 15 W) can be turned down between requests and are back up before the request reads its prompt: the request waits for the wake script for at most 30 s, so a stuck script delays an answer instead of losing it. The scripts get `MAYA_HOOK_EVENT` (idle or wake), `MAYA_HOOK_IDLE_S`, `MAYA_HOOK_MODEL` and `MAYA_HOOK_GPUS` (e.g. `0,1,2,3`), and the model stays loaded either way - this is not the idle unload. The idle check counts a request from its admission: one whose engine is still starting (the first request, or one after an idle unload) or that waits in line holds its place in the request queue, and the idle hook waits for it too. [docs/SETUP.md](docs/SETUP.md#turning-the-gpus-down-when-idle)
+
 ## v1.2.14 - 2026-12-12
 
 Multi-model speed, setup and community release adding automatic AMD Gorgon Halo + RX 7900 XTX multi-GPU splitting on stock ROCm for **GLM-5.3-Flash** and **Hy4-Flash**, faster **Inkling 2 Mini** on Intel Arc, faster **Qwen4-35B-A3B** cold starts and AMD RX 7900 XTX prompt reading, AMD multi-GPU setup for **Inkling 2 Small**, 17 community pull requests, and targeted fixes across **Ling-3.2-air**, **Hy4-Flash**, **Qwen4-35B-A3B** and **AMD HIP**.

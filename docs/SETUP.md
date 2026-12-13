@@ -299,6 +299,65 @@ in VRAM warm up again over the next answers. With `MAYA_GLM_SLOT_KEEP=1` the con
 the disk on the way out and read back, so the next turn of the same chat reads only its new tokens (1,630 of 1,690
 prompt tokens reused after an unload). `0` (the default): never. A new `--setup` keeps both lines.
 
+## Turning the GPUs down when idle
+
+Some cards keep drawing power while the model sits loaded: with a CUDA context open they do not drop into their idle
+power state (a V100 idles at 50 W or so per card instead of 15 W). Hooks let the server run a script when it has
+nothing to do and another one when a request comes, so the GPUs go down between requests and are back up in time. In
+the config, `maya-<model>.json`:
+
+```json
+"hook_idle": "sudo /opt/maya/gpu-idle.sh",
+"hook_wake": "sudo /opt/maya/gpu-wake.sh",
+"hook_idle_after": 300
+```
+
+(`--hook-idle`, `--hook-wake` and `--hook-idle-after` on the server's command line do the same.) After
+`hook_idle_after` seconds with no request in the server's hands - none running, none waiting in line, none still
+loading its engine - the idle hook runs once; the model stays loaded, only the GPUs are turned down. The first request
+that ends such an idle period runs the wake hook first and waits for it
+for at most 30 seconds, so its prompt is not read at minimum clocks. Then the cycle starts again: the idle hook fires
+once per idle period, and a request re-arms it. `0` fires the idle hook as soon as the server is idle; 300 is the
+default, long enough that the pauses of an agent session do not flap the GPUs up and down.
+
+Each value is one shell line, so it can hold arguments and `sudo`. One script can serve both directions, by what it
+finds in its environment:
+
+| Variable | What it holds |
+| --- | --- |
+| `MAYA_HOOK_EVENT` | `idle` or `wake` |
+| `MAYA_HOOK_IDLE_S` | the configured idle threshold, e.g. `300` |
+| `MAYA_HOOK_MODEL` | what runs, e.g. `GLM-5.3 · Maya-XS` |
+| `MAYA_HOOK_GPUS` | the server's GPUs as nvidia-smi numbers them, e.g. `0,1,2,3` |
+
+Two scripts for the four V100s of the intro, with the same limits your manual script sets:
+
+```sh
+#!/bin/sh
+# gpu-idle.sh - Maya is idle: minimum clocks and power
+nvidia-smi -i "${MAYA_HOOK_GPUS:?}" -lgc 210,210
+nvidia-smi -i "${MAYA_HOOK_GPUS:?}" -pl 100
+```
+
+```sh
+#!/bin/sh
+# gpu-wake.sh - a request is waiting: clocks and power back
+nvidia-smi -i "${MAYA_HOOK_GPUS:?}" -rgc
+nvidia-smi -i "${MAYA_HOOK_GPUS:?}" -pl 250
+```
+
+`nvidia-smi -pl` and `-lgc` need root: if the server does not run as root, let it call nvidia-smi through
+passwordless sudo and nothing else. `sudo visudo -f /etc/sudoers.d/maya-nvidia-smi`:
+
+```
+maya ALL=(root) NOPASSWD: /usr/bin/nvidia-smi
+```
+
+(replace `maya` with the user the server runs as, and check the path with `which nvidia-smi`). A script that fails or
+hangs never takes a request down: it is killed after its timeout (30 s for the wake hook, 60 s for the idle one) and
+the server's log says what it printed. If the model unloads when idle too (`idle_unload_s`), both work together: the
+idle hook fires while the model is still loaded, the wake hook runs before the model loads again.
+
 ## If the build fails
 
 - **Visual Studio Build Tools are installed but not found (Windows):** Maya checks the Installer's

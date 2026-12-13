@@ -3533,6 +3533,149 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("running out of RAM", self.note("ds4: something else\n", returncode=-9))
 
 
+class Hooks(unittest.TestCase):
+    """The idle/wake hooks ("hook_idle" / "hook_wake"): scripts that turn idle GPUs down and back up, e.g. on a V100
+    box, against the mock engine (no GPU, no pack).  The scripts are shell lines, so these tests need a POSIX shell."""
+
+    @classmethod
+    def setUpClass(cls):
+        if os.name == "nt":
+            raise unittest.SkipTest("the hook scripts in these tests are POSIX shell lines")
+        tok = ByteTokenizer()
+        cls.engine = MockEngine(tok, "hi", max_context=CTX)
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def post(self, text="hi"):
+        req = urllib.request.Request(self.base + "/v1/chat/completions",
+                                     data=json.dumps({"model": "m",
+                                                      "messages": [{"role": "user", "content": text}]}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.svc.hook_idle_after = 0.3
+        self.svc.hooks_asleep = False
+        self.svc.hook_idle_cmd = self.svc.hook_wake_cmd = ""
+
+    def marker(self, name):
+        mark = Path(self.tmp.name) / name
+        mark.touch()
+        return mark
+
+    def test_idle_hook_fires_once_per_idle_period(self):
+        mark = self.marker("idle")
+        self.svc.hook_idle_cmd = f"echo idle >> '{mark}'"
+        self.svc.start_hooks()
+        time.sleep(2.0)                                  # the watcher ticks every second at this threshold
+        self.assertEqual(mark.read_text().splitlines(), ["idle"])
+        time.sleep(2.0)                                  # still idle: not again
+        self.assertEqual(mark.read_text().splitlines(), ["idle"])
+        self.svc.hooks_asleep = False                    # ... and a request's end re-arms it
+        self.svc.last_request_at = time.time() - 1.0
+        time.sleep(2.0)
+        self.assertEqual(mark.read_text().splitlines(), ["idle", "idle"])
+
+    def test_idle_hook_stays_quiet_while_a_request_runs_or_waits(self):
+        mark = self.marker("idle")
+        self.svc.hook_idle_cmd = f"echo idle >> '{mark}'"
+        self.svc.hooks_asleep = True                     # as if the idle period had already fired
+        self.svc.last_request_at = time.time() - 3600
+        self.assertEqual(self.post(), 200)               # the request ends the idle period
+        self.assertFalse(self.svc.hooks_asleep)
+        self.assertEqual(mark.read_text(), "")           # ... and the idle script did not fire over it
+
+    def test_no_idle_hook_while_the_engine_loads(self):
+        """Issue from the server: the first request came while the engine was still starting (or one after an idle
+        unload was loading again): nothing else says busy yet - the status turns only at the engine grab - and the
+        idle clock still counted from the server's start.  The load is activity: the idle hook must wait."""
+        mark = self.marker("idle")
+        wake = self.marker("wake")
+        self.svc.last_request_at = None                   # the server's first request
+        self.svc.hooks_asleep = True                      # the startup idle already fired
+        self.svc.hook_idle_cmd = f"echo idle >> '{mark}'"
+        self.svc.hook_wake_cmd = f"echo wake >> '{wake}'"
+        self.svc.start_hooks()
+        old_ensure = self.svc.ensure_engine
+        def slow_load():                                  # the caller holds its FIFO place while this runs
+            time.sleep(2.5)
+            old_ensure()
+        self.svc.ensure_engine = slow_load
+        self.addCleanup(setattr, self.svc, "ensure_engine", old_ensure)
+        self.assertEqual(self.post(), 200)
+        self.assertEqual(wake.read_text().splitlines(), ["wake"])   # the request woke the server
+        self.assertEqual(mark.read_text(), "")                      # ... and the load was not idle
+        self.assertFalse(self.svc.hooks_asleep)
+
+    def test_no_idle_hook_while_a_request_is_served_or_in_line(self):
+        """Prompt processing, thinking, writing the answer and the queue in front of them are all activity: with a
+        request at the engine and one waiting behind it, no idle hook fires however small the threshold."""
+        mark = self.marker("idle")
+        self.svc.hook_idle_cmd = f"echo idle >> '{mark}'"
+        self.svc.last_request_at = time.time()            # a request has just finished
+        self.svc.start_hooks()
+        engine = self.svc.engine
+        old_generate = engine.generate
+        def slow(ids, max_new, sampling, cancel, embeddings=None):
+            time.sleep(2.5)
+            yield from old_generate(ids, max_new, sampling, cancel, embeddings)
+        engine.generate = slow
+        self.addCleanup(setattr, engine, "generate", old_generate)
+        first = threading.Thread(target=lambda: results.append(self.post()), daemon=True)
+        results: list[int] = []
+        first.start()
+        time.sleep(1.0)                                   # the first request holds the engine now
+        self.assertEqual(self.post(), 200)                # the second queues behind it, then is served
+        first.join(timeout=30)
+        self.assertEqual(results, [200])
+        self.assertEqual(mark.read_text(), "")
+
+    def test_wake_hook_runs_once_and_before_the_request(self):
+        mark = self.marker("wake")
+        self.svc.hook_wake_cmd = f"echo wake >> '{mark}'"
+        self.svc.hooks_asleep = True
+        self.assertEqual(self.post(), 200)               # the script runs inside the request, before the answer
+        self.assertEqual(mark.read_text().splitlines(), ["wake"])
+        self.assertFalse(self.svc.hooks_asleep)
+        self.assertEqual(self.post(), 200)               # the server is awake now: not again
+        self.assertEqual(mark.read_text().splitlines(), ["wake"])
+
+    def test_wake_hook_that_hangs_cannot_lose_the_request(self):
+        from unittest.mock import patch
+        import serve.server
+        mark = self.marker("wake")
+        self.svc.hook_wake_cmd = f"echo wake >> '{mark}'; sleep 30"
+        self.svc.hooks_asleep = True
+        with patch.object(serve.server, "HOOK_WAKE_TIMEOUT_S", 1.0):
+            started = time.time()
+            self.assertEqual(self.post(), 200)           # the request survives the stuck script
+            took = time.time() - started
+        self.assertIn("wake", mark.read_text())
+        self.assertLess(took, 15.0)                      # cut off at the timeout, not at the script's 30 s
+
+    def test_scripts_get_their_event_and_settings(self):
+        mark = self.marker("env")
+        cmd = f'echo "$MAYA_HOOK_EVENT|$MAYA_HOOK_IDLE_S|$MAYA_HOOK_GPUS" >> \'{mark}\''
+        self.svc.hook_idle_cmd = cmd
+        self.svc.hook_wake_cmd = cmd
+        self.svc.hooks_asleep = True
+        self.svc.gpu_indices = [0, 2]
+        self.assertEqual(self.post(), 200)
+        self.svc.hook_idle_after = 12.0
+        self.svc._run_hook("idle", timeout=10.0)
+        lines = mark.read_text().splitlines()
+        self.assertEqual(lines, ["wake|0.3|0,2", "idle|12|0,2"])
+
 class Ds4OneGpuSwitchNote(unittest.TestCase):
     """#1120: DS4_STREAM_WIN / DS4_LAND set by hand for DeepSeek on one AMD GPU: the start says they do not apply."""
 
