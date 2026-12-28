@@ -66,7 +66,8 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1_raw
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
                    float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split = 0,
-                   float* checkpoint = nullptr, int checkpoint_after = 0);
+                   float* checkpoint = nullptr, int checkpoint_after = 0,
+                   void* wy_scratch = nullptr, size_t wy_scratch_bytes = 0);
 
 /// DSA after the first projections, per token t at position p0 + t: q_a norm (-> qr F32 + FP16), kv_a norm into the
 /// latent cache, the indexer key's layer norm and the compressor gate into their caches.
