@@ -15,7 +15,8 @@ foreach(_f IN LISTS _files)
   endif()
   # W10 (Maya v1.1.3): Flash-only decode paths that glm-dsa never reaches - checked below that their gates exist:
   #   glm_rows.cu    --parallel's batched rows: rows_alloc is skipped on glm-dsa (glm_rows_ok, glm_multi.cu)
-  #   glm_window.cu  the DFlash2 verify window: --dflash is refused on glm-dsa (glm_dflash_ok, glm_model.cu)
+  #   glm_window.cu  the DFlash2 verify window: glm-dsa runs it too - glm_dflash_ok is open and GlmDflash::bind
+  #                  checks the drafter was made for this model (glm_dflash_ok, glm_model.cu)
   #   glm_mtp_rows.cu  the several-conversation MTP rows: mtpw_alloc / mtpw_ok are gated by glm_rows_ok
   if(_name STREQUAL "glm_rows.cu" OR _name STREQUAL "glm_window.cu" OR _name STREQUAL "glm_mtp_rows.cu")
     continue()
