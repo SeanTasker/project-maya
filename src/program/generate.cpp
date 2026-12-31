@@ -1445,6 +1445,7 @@ static int glm_pack_generate(const Options& o) {
         return id.str();
     }();
     std::unique_ptr<maya::core::statecache::StateCache> state_cache;
+    const bool state_debug = env_num("MAYA_GLM_STATE_DEBUG", 0) != 0;
     if (o.serve && model.fast() && env_num("MAYA_GLM_STATE_CACHE", 0) != 0 && !getenv("MAYA_GLM_NO_REUSE")) {
         try {
             auto config = maya::core::statecache::Config::environment((fs::path(o.glm_pack) / "state-cache").string(), "GLM");
@@ -1495,10 +1496,12 @@ static int glm_pack_generate(const Options& o) {
             std::vector<maya::core::statecache::RegionSource> sources;
             if (model.state_sources(prefix, checkpoint, sources, error)) {
                 capture.prefix = std::move(prefix); capture.anchor = anchor; capture.frontier = frontier;
-                state_cache->publish(std::move(capture), sources, error);
+                if (!state_cache->publish(std::move(capture), sources, error) && error.empty())
+                    error = "not admitted by the eviction policy";
             }
             if (!error.empty()) std::fprintf(stderr, "glm state cache: capture skipped (%s)\n", error.c_str());
             std::printf("STATE %s\n", state_cache->report().c_str());
+            if (state_debug) std::fprintf(stderr, "STATE %s\n", state_cache->report().c_str());
         } catch (const std::bad_alloc&) {
             std::fprintf(stderr, "glm state cache: capture does not fit in host memory\n");
         }
@@ -2053,6 +2056,29 @@ static int glm_pack_generate(const Options& o) {
                 std::fprintf(stderr, "glm slots: ROUNDTRIP took back %zu of %zu tokens\n", back, reuse);
                 reuse = back;
             }
+        }
+        if (state_cache && !abl_want) {
+            std::string resume_debug;
+            auto lease = state_cache->find_resume(state_prefix(prompt), true, state_debug ? &resume_debug : nullptr);
+            if (!resume_debug.empty()) std::fprintf(stderr, "glm state cache: %s\n", resume_debug.c_str());
+            if (lease && lease.tokens() > reuse) {
+                std::string error;
+                if (model.state_load(*state_cache, lease, error)) {
+                    state_cache->restored(lease);
+                    reuse = lease.tokens();
+                    snap_tokens = lease.prefix().tokens;
+                    snap_img_hash = img_hash(reuse);
+                    snap_in_slot = false;
+                    ckpt_drop_past(0);
+                    from_ckpt = false;
+                    std::fprintf(stderr, "glm state cache: restored %zu of %zu prompt tokens\n", reuse, prompt.size());
+                } else {
+                    reuse = 0;
+                    snap_tokens.clear();
+                    std::fprintf(stderr, "glm state cache: restore failed (%s); recomputing\n", error.c_str());
+                }
+            }
+            state_cache->release(lease);
         }
         if (reuse == 0 && !state_cache && !abl_want) reuse = maya::core::glmpc::engine_take(model, prompt, cur_img_pos.empty(), snap_tokens, snap_img_hash, snap_in_slot, kNoImages);   // glm-dsa B14.14
         if (reuse == 0) model.reset();

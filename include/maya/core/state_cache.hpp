@@ -142,7 +142,7 @@ public:
 
     bool publish(Capture capture, std::string& error);
     bool publish(Capture metadata, const std::vector<RegionSource>& sources, std::string& error);
-    Lease find_resume(const Prefix& prompt, bool need_sample = true);
+    Lease find_resume(const Prefix& prompt, bool need_sample = true, std::string* debug = nullptr);
     bool restore(const Lease& lease, std::vector<Region>& regions, std::string& error);
     // Layouts are validated before any native write. A failed write/load requires
     // the adapter to reset its private arena before recomputing.

@@ -6988,8 +6988,7 @@ class Service:
                             sampling = loop_guard.block_sampling(sampling, tries[key])
                             parser, detok, held, said[:], reason_said[:] = \
                                 new_parser(), make_detokenizer(seg["next"]), "", [], []
-                            in_think = bool(thinking) and self.think_end_id is not None and \
-                                not getattr(self.template, "nemochonk", False)
+                            in_think = bool(thinking) and self.think_end_id is not None and not getattr(self.template, "nemochonk", False)
                             continue
                         seg["ids"].append(t)
                         if parser.state == "reasoning":

@@ -339,7 +339,8 @@ def stream_request(base: str, body: dict, timeout: float, key: str | None, t0: f
         headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
     rec = {"t_send": time.time() - t0, "t_first": None}
-    usage, timings, answer, complete = {}, None, [], False
+    usage, timings, answer = {}, None, []
+    complete = False
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", errors="replace").strip()

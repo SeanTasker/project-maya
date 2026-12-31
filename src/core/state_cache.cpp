@@ -867,14 +867,32 @@ bool StateCache::publish(Capture metadata, const std::vector<RegionSource>& sour
     }
 }
 
-StateCache::Lease StateCache::find_resume(const Prefix& prompt, bool need_sample) {
+StateCache::Lease StateCache::find_resume(const Prefix& prompt, bool need_sample, std::string* debug) {
     std::lock_guard lock(p_->mutex);
+    size_t debug_units = 0, debug_dead = 0, debug_identity = 0, debug_best = 0, debug_best_size = 0;
     Lease found;
     for (const auto& [key, u] : p_->units) {
         (void) key;
+        if (debug) {
+            ++debug_units;
+            if (u->dead) { ++debug_dead; continue; }
+            const bool same = u->prefix.identity == prompt.identity;
+            if (same) ++debug_identity;
+            size_t lcp = 0;
+            const size_t n = std::min(u->prefix.tokens.size(), prompt.tokens.size());
+            while (lcp < n && u->prefix.tokens[lcp] == prompt.tokens[lcp]) ++lcp;
+            if (same && lcp > debug_best) { debug_best = lcp; debug_best_size = u->prefix.tokens.size(); }
+        }
         if (u->dead || u->prefix.tokens.size() < found.tokens() || prompt.tokens.size() < u->min_prompt_tokens || !extends(prompt, u->prefix) ||
             (need_sample && u->prefix.tokens.size() == prompt.tokens.size() && !u->sampling_ready)) continue;
         found.unit_ = u;
+    }
+    if (debug) {
+        std::ostringstream out;
+        out << "resume debug: units=" << debug_units << " (dead " << debug_dead << ", this identity " << debug_identity
+            << "), prompt tokens=" << prompt.tokens.size() << ", best shared prefix=" << debug_best
+            << " of a " << debug_best_size << "-token state";
+        *debug = out.str();
     }
     if (found) {
         found.unit_->stamp = p_->stats.watermark; found.unit_->used_at = p_->clock(); ++found.unit_->uses;

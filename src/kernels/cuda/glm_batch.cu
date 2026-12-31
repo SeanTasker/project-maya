@@ -3062,6 +3062,8 @@ void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_
         return env != nullptr && std::atoi(env) != 0;
     }();
     if (wy_on) {
+        // NB: the WY fast path skips the checkpoint capture rows (the state cache's in-prefill marks);
+        // it is sm_80+ and opt-in (MAYA_GLM_KDA_WY), and the exact scalar path below runs on Volta.
         static int sm_major[16] = {};
         int dev = 0;
         cudaGetDevice(&dev);
